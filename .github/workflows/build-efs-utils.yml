@@ -1,218 +1,214 @@
 name: Build AWS EFS Utils for Debian 13
 
 on:
-  workflow_dispatch:          # Manual trigger from GitHub UI
   schedule:
-    - cron: '0 */6 * * *'     # Runs every 6 hours (00:00, 06:00, 12:00, 18:00 UTC)
+    # Every 6 hours. Minute 17 rather than :00, when GitHub's scheduler is
+    # busiest and scheduled runs are most often delayed or dropped.
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Build and verify even if this version is already released (nothing is published then)
+        type: boolean
+        default: false
+
+# One run at a time, so a manual and a scheduled run never publish the same version twice.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+# No token permissions by default: each job asks only for what it needs.
+permissions: {}
+
+defaults:
+  run:
+    shell: bash   # bash -eo pipefail, also inside the Debian container (whose sh is dash)
+
+env:
+  UPSTREAM_REPO: aws/efs-utils
+  DISTRO: debian13
 
 jobs:
-  build-deb:
+  check:
+    name: Check upstream release
     runs-on: ubuntu-latest
-    container:
-      image: debian:trixie
+    timeout-minutes: 5
     permissions:
-      contents: write         # Required for creating/updating GitHub Releases
-
+      contents: read
+    outputs:
+      upstream_tag: ${{ steps.upstream.outputs.upstream_tag }}
+      commit: ${{ steps.upstream.outputs.commit }}
+      nvr: ${{ steps.upstream.outputs.nvr }}
+      tag: ${{ steps.upstream.outputs.tag }}
+      build: ${{ steps.decide.outputs.build }}
+      publish: ${{ steps.decide.outputs.publish }}
     steps:
-      - name: Install Dependencies
+      - name: Find the latest upstream release
+        id: upstream
         run: |
-          set -eux
-          apt-get update
-          apt-get install -y \
-            git binutils libssl-dev pkg-config gettext make cmake wget perl \
-            gcc-13 g++-13 golang-go jq curl ca-certificates
-          # NOTE: apt's rustc/cargo are deliberately NOT installed.
-          # Debian 13 ships rustc 1.85, upstream needs 1.91.1+; rustup below
-          # provides it, and having two toolchains on PATH only causes confusion.
+          set -euo pipefail
+          URL="https://github.com/${UPSTREAM_REPO}.git"
 
-      - name: Install Latest Rust via rustup
-        run: |
-          set -eux
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          # AWS tags every release as vX.Y.Z; build the newest one (never an
+          # unreleased master). Other tag shapes, such as v1.29.1-mac, are skipped.
+          UPSTREAM_TAG=$(git ls-remote --tags --refs "$URL" | sed 's#.*refs/tags/##' \
+                         | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n1)
+          if [ -z "$UPSTREAM_TAG" ]; then
+            echo "::error::No vX.Y.Z tag found in ${UPSTREAM_REPO}"
+            exit 1
+          fi
 
-      - name: Clone EFS Utils Repository
-        run: git clone --depth 1 https://github.com/aws/efs-utils.git
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$UPSTREAM_TAG" "$URL" upstream
+          COMMIT=$(git -C upstream rev-parse HEAD)
 
-      - name: Check for New Upstream Version
-        id: check-version
-        working-directory: efs-utils
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -eu
+          # The package version is "$VERSION-$RELEASE" (dist/amazon-efs-utils.control).
+          # Track both: a RELEASE-only bump (e.g. 3.3.0-1 -> 3.3.0-3) is a new package.
+          VERSION=$(sed -n 's/^VERSION="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' upstream/build-deb.sh)
+          RELEASE=$(sed -n 's/^RELEASE="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' upstream/build-deb.sh)
 
-          # Upstream defines BOTH a version and a release; the package version is
-          # "$VERSION-$RELEASE" (see dist/amazon-efs-utils.control). Track both --
-          # a RELEASE-only bump (1 -> 3 in Nov 2025) is still a new package.
-          VERSION=$(sed -n 's/^VERSION=\(.*\)$/\1/p' build-deb.sh | tr -d '"' | head -n1)
-          RELEASE=$(sed -n 's/^RELEASE=\(.*\)$/\1/p' build-deb.sh | tr -d '"' | head -n1)
-
-          if [ -z "$VERSION" ] || [ -z "$RELEASE" ]; then
-            echo "::error::Could not parse VERSION/RELEASE from upstream build-deb.sh"
-            grep -nE '^(VERSION|RELEASE)=' build-deb.sh || true
+          # Strict formats: these values end up in tags, file names and release notes.
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$RELEASE" =~ ^[0-9]+$ ]]; then
+            echo "::error::Unexpected VERSION/RELEASE in build-deb.sh at ${UPSTREAM_TAG}"
+            grep -nE '^(VERSION|RELEASE)=' upstream/build-deb.sh || true
+            exit 1
+          fi
+          if [ "v${VERSION}" != "$UPSTREAM_TAG" ]; then
+            echo "::error::Tag ${UPSTREAM_TAG} does not match VERSION=${VERSION} in build-deb.sh"
             exit 1
           fi
 
           NVR="${VERSION}-${RELEASE}"
-          TAG="amazon-efs-utils-debian13-v${NVR}"
-          echo "Upstream: VERSION=${VERSION} RELEASE=${RELEASE} -> ${NVR}"
-
+          TAG="amazon-efs-utils-${DISTRO}-v${NVR}"
+          echo "Upstream ${UPSTREAM_TAG} (${COMMIT}): VERSION=${VERSION} RELEASE=${RELEASE} -> ${TAG}"
           {
-            echo "version=${VERSION}"
-            echo "release=${RELEASE}"
+            echo "upstream_tag=${UPSTREAM_TAG}"
+            echo "commit=${COMMIT}"
             echo "nvr=${NVR}"
             echo "tag=${TAG}"
           } >> "$GITHUB_OUTPUT"
 
-          # Ask GitHub directly whether we already published this exact NVR.
-          # Far more reliable than regex-scraping a release body.
-          API_URL="https://api.github.com/repos/${{ github.repository }}/releases/tags/${TAG}"
+      - name: Check whether it is already released
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.upstream.outputs.tag }}
+          REBUILD: ${{ inputs.rebuild || false }}
+        run: |
+          set -euo pipefail
           CODE=$(curl -sS -o /dev/null -w '%{http_code}' \
                    -H "Authorization: Bearer ${GH_TOKEN}" \
                    -H "Accept: application/vnd.github+json" \
-                   "$API_URL")
+                   "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")
+          case "$CODE" in
+            200) RELEASED=true ;;
+            404) RELEASED=false ;;
+            *) echo "::error::Unexpected HTTP ${CODE} looking up release ${TAG}"; exit 1 ;;
+          esac
 
-          if [ "$CODE" = "200" ]; then
-            echo "Release ${TAG} already exists -> nothing to do"
-            echo "should_build=false" >> "$GITHUB_OUTPUT"
-          elif [ "$CODE" = "404" ]; then
-            echo "No release for ${TAG} -> building"
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          if [ "$RELEASED" = false ]; then
+            BUILD=true;  PUBLISH=true;  MSG="new version: build and publish"
+          elif [ "$REBUILD" = true ]; then
+            BUILD=true;  PUBLISH=false; MSG="already released: rebuild requested, nothing will be published"
           else
-            echo "::error::Unexpected HTTP ${CODE} from ${API_URL}"
-            exit 1
+            BUILD=false; PUBLISH=false; MSG="already released: nothing to do"
           fi
+          echo "${TAG}: ${MSG}" | tee -a "$GITHUB_STEP_SUMMARY"
+          { echo "build=${BUILD}"; echo "publish=${PUBLISH}"; } >> "$GITHUB_OUTPUT"
 
-      # Runs when there is nothing new to build. Makes sure the release of the
-      # current upstream version is the one marked Latest (the repo sidebar
-      # shows its name and date) and carries the version-less .deb that
-      # /releases/latest/download/<name> serves. Does nothing once both hold;
-      # it also moves releases published before this rule onto it.
-      # Note: if another release is marked Latest by hand, this sets it back.
-      - name: Ensure Current Release Is Latest
-        if: steps.check-version.outputs.should_build == 'false'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ steps.check-version.outputs.tag }}
-          NVR: ${{ steps.check-version.outputs.nvr }}
-        shell: bash
+  build:
+    name: Build and verify .deb
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Runs upstream's build script and downloads crates, so it gets no write access.
+    permissions:
+      contents: read
+    container:
+      image: debian:trixie
+    outputs:
+      deb_name: ${{ steps.build.outputs.deb_name }}
+      arch: ${{ steps.build.outputs.arch }}
+      pkg_version: ${{ steps.build.outputs.pkg_version }}
+    steps:
+      - name: Install build dependencies
         run: |
-          # pipefail: a failed upload in `curl | jq` must stop the step,
-          # otherwise the release would be marked Latest without the asset.
-          set -euo pipefail
-          API="https://api.github.com/repos/${REPO}"
-          api() { curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "$@"; }
+          set -euxo pipefail
+          apt-get update
+          apt-get install -y \
+            git binutils libssl-dev pkg-config gettext make cmake wget perl \
+            gcc-13 g++-13 golang-go curl ca-certificates
+          # Debian's rustc/cargo are deliberately NOT installed: Debian 13 ships
+          # rustc 1.85 and upstream needs 1.91.1+; rustup below provides it.
 
-          # Keep the JSON in a file: echo'ing it through a shell variable can mangle
-          # the escapes in the release body (dash's echo expands \n).
-          REL=release.json
-          api "${API}/releases/tags/${TAG}" > "$REL"
-          REL_ID=$(jq -r .id "$REL")
+      - name: Install Rust (rustup, stable)
+        run: |
+          set -euxo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-          # e.g. amazon-efs-utils-4.0.1-1.debian13_amd64.deb -> amazon-efs-utils-latest.debian13_amd64.deb
-          DEB_NAME=$(jq -r --arg p "amazon-efs-utils-${NVR}." \
-            '[.assets[].name | select(startswith($p) and endswith(".deb"))] | first // empty' "$REL")
-          if [ -z "$DEB_NAME" ]; then
-            echo "::warning::${TAG} has no amazon-efs-utils-${NVR}.*.deb asset; leaving it alone"
-            exit 0
-          fi
-          STABLE_NAME="amazon-efs-utils-latest.${DEB_NAME#"amazon-efs-utils-${NVR}."}"
+      - name: Check out ${{ env.UPSTREAM_REPO }} ${{ needs.check.outputs.upstream_tag }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.check.outputs.commit }}   # the exact commit the check job saw
+          path: efs-utils
+          persist-credentials: false
 
-          if jq -e --arg n "$STABLE_NAME" 'any(.assets[]; .name == $n)' "$REL" >/dev/null; then
-            echo "${TAG} already has ${STABLE_NAME}"
-          else
-            echo "Adding ${STABLE_NAME} (copy of ${DEB_NAME}) to ${TAG}"
-            ASSET_ID=$(jq -r --arg n "$DEB_NAME" '.assets[] | select(.name == $n) | .id' "$REL")
-            DIGEST=$(jq -r --arg n "$DEB_NAME" '.assets[] | select(.name == $n) | .digest // empty' "$REL")
-            curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/octet-stream" \
-              -o "$STABLE_NAME" "${API}/releases/assets/${ASSET_ID}"
-            if [ -n "$DIGEST" ]; then
-              echo "${DIGEST#sha256:}  ${STABLE_NAME}" | sha256sum -c -
-            fi
-            curl -fsS -X POST \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H "Content-Type: application/vnd.debian.binary-package" \
-              --data-binary "@${STABLE_NAME}" \
-              "https://uploads.github.com/repos/${REPO}/releases/${REL_ID}/assets?name=${STABLE_NAME}" \
-              | jq '{name, size, digest}'
-          fi
-
-          # Only after the asset is in place, so the /releases/latest/download/ URL never 404s.
-          LATEST_TAG=$(api "${API}/releases/latest" | jq -r .tag_name)
-          if [ "$LATEST_TAG" = "$TAG" ]; then
-            echo "${TAG} is already Latest"
-          else
-            echo "Latest is ${LATEST_TAG}; marking ${TAG} as Latest"
-            api -X PATCH "${API}/releases/${REL_ID}" -d '{"make_latest":"true"}' | jq '{tag_name, name}'
-          fi
-
-      - name: Build Package
+      - name: Build package
         id: build
-        if: steps.check-version.outputs.should_build == 'true'
         working-directory: efs-utils
+        env:
+          NVR: ${{ needs.check.outputs.nvr }}
         run: |
-          set -eux
-          . "$HOME/.cargo/env"
+          set -euxo pipefail
 
-          # Force consistent GCC 13 everywhere (fixes LTO version mismatch)
-          export CC=gcc-13
-          export CXX=g++-13
+          # One GCC everywhere (C, C++ and the Rust linker), or LTO objects mismatch.
+          export CC=gcc-13 CXX=g++-13
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=gcc-13
 
-          # Append the Debian 13 suffix to WHATEVER release upstream currently uses.
-          # The old pattern was ^RELEASE=1$, which silently stopped matching when
-          # upstream moved to RELEASE=3 -- sed exits 0 on no-match, so the build
-          # kept producing an un-suffixed .deb and only the later `cp` blew up.
-          sed -i -E 's/^RELEASE=([0-9]+)$/RELEASE=\1.debian13/' build-deb.sh
-
-          # Fail loudly if the substitution did not take effect.
-          grep -qE '^RELEASE=[0-9]+\.debian13$' build-deb.sh || {
-            echo "::error::RELEASE suffix not applied -- upstream build-deb.sh format changed"
+          # Mark the package as a Debian 13 build: RELEASE=N -> RELEASE=N.debian13.
+          sed -i -E "s/^RELEASE=([0-9]+)$/RELEASE=\1.${DISTRO}/" build-deb.sh
+          grep -qE "^RELEASE=[0-9]+\.${DISTRO}$" build-deb.sh || {
+            echo "::error::RELEASE suffix not applied; upstream build-deb.sh format changed"
             grep -nE '^(VERSION|RELEASE)=' build-deb.sh
             exit 1
           }
-          grep -E '^(VERSION|RELEASE)=' build-deb.sh
 
           ./build-deb.sh
 
-          # ---- Discover the artifact; never reconstruct its name by hand. ----
-          # build-deb.sh copies the .deb into build/ as
-          #   amazon-efs-utils-${VERSION}-${RELEASE}_${ARCH}.deb
-          # with ARCH from `dpkg --print-architecture`.
-          DEB=$(ls -1 build/amazon-efs-utils-*.deb | head -n1)
-          test -f "$DEB"
+          # build-deb.sh writes build/amazon-efs-utils-${VERSION}-${RELEASE}_${ARCH}.deb.
+          shopt -s nullglob
+          DEBS=(build/amazon-efs-utils-*.deb)
+          if [ "${#DEBS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one .deb in build/, found ${#DEBS[@]}: ${DEBS[*]}"
+            exit 1
+          fi
+          DEB=${DEBS[0]}
 
           ARCH=$(dpkg-deb -f "$DEB" Architecture)
           PKG_VERSION=$(dpkg-deb -f "$DEB" Version)
-
-          LATEST="build/amazon-efs-utils-latest.debian13_${ARCH}.deb"
-          cp "$DEB" "$LATEST"
-          ls -l build/*.deb
+          if [ "$PKG_VERSION" != "${NVR}.${DISTRO}" ]; then
+            echo "::error::Built version ${PKG_VERSION}, expected ${NVR}.${DISTRO}"
+            exit 1
+          fi
 
           {
             echo "deb_path=efs-utils/${DEB}"
-            echo "latest_path=efs-utils/${LATEST}"
             echo "deb_name=$(basename "$DEB")"
-            echo "latest_name=$(basename "$LATEST")"
             echo "arch=${ARCH}"
             echo "pkg_version=${PKG_VERSION}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Verify the Debian Package
-        if: steps.check-version.outputs.should_build == 'true'
+      - name: Verify the package installs and works
+        env:
+          DEB_PATH: ${{ steps.build.outputs.deb_path }}
         run: |
-          set -eux
+          set -euxo pipefail
           export DEBIAN_FRONTEND=noninteractive
-          apt-get update
-          apt-get install -y "./${{ steps.build.outputs.deb_path }}"
+          apt-get install -y "./${DEB_PATH}"
 
-          # Real assertions. The previous `amazon-efs-utils --version` checked a
-          # binary that does not exist -- and because it sat on the left of an
-          # `&&`, set -e did not fail the step, so verification was a no-op.
           dpkg -s amazon-efs-utils | grep -E '^(Package|Version|Architecture):'
-
           test -x /sbin/mount.efs
           test -x /sbin/mount.s3files
           test -x /usr/bin/efs-proxy
@@ -221,86 +217,92 @@ jobs:
           # Informational only: --version support is not guaranteed across releases.
           /sbin/mount.efs --version || echo "note: mount.efs did not accept --version"
 
-          echo "Verification passed."
-
-      - name: Upload Artifact (temporary download)
-        if: steps.check-version.outputs.should_build == 'true'
-        uses: actions/upload-artifact@v4
+      - name: Upload .deb for the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: amazon-efs-utils-debian13
-          path: efs-utils/build/amazon-efs-utils*.deb
-          retention-days: 14
+          name: deb
+          path: ${{ steps.build.outputs.deb_path }}
           if-no-files-found: error
+          retention-days: 7
 
-      - name: Publish Versioned Release (immutable)
-        if: steps.check-version.outputs.should_build == 'true'
-        uses: softprops/action-gh-release@v2
+  publish:
+    name: Publish release
+    needs: [check, build]
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write       # create the release and its tag
+      id-token: write       # sign the build provenance attestation
+      attestations: write   # store the attestation
+    steps:
+      - name: Download .deb
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          tag_name: ${{ steps.check-version.outputs.tag }}
-          name: amazon-efs-utils-debian13 v${{ steps.check-version.outputs.nvr }}
-          body: |
-            **Debian 13 (trixie) build of amazon-efs-utils**
+          name: deb
+          path: dist
 
-            - Upstream version: `${{ steps.check-version.outputs.version }}`
-            - Upstream release: `${{ steps.check-version.outputs.release }}`
-            - Package version: `${{ steps.build.outputs.pkg_version }}`
-            - Architecture: `${{ steps.build.outputs.arch }}`
-            - Asset: `${{ steps.build.outputs.deb_name }}`
-            - Built on: ${{ github.event_name == 'schedule' && 'scheduled run (every 6h)' || 'manual trigger' }}
-            - GitHub Actions run: ${{ github.run_id }}
-            - Verification: install + binary checks passed
-
-            Stable download URL (always resolves to the release marked *Latest*):
-            `https://github.com/${{ github.repository }}/releases/latest/download/${{ steps.build.outputs.latest_name }}`
-          # The version-less copy is attached here so that GitHub's built-in
-          # /releases/latest/download/<name> redirect resolves to this release.
-          files: |
-            ${{ steps.build.outputs.deb_path }}
-            ${{ steps.build.outputs.latest_path }}
-          draft: false
-          prerelease: false
-          # This release is the real "Latest": the repo sidebar shows its name
-          # and publish date. (The rolling release below never gets a new
-          # publish date -- updating a release does not re-publish it.)
-          make_latest: true
+      - name: Add version-less copy
+        id: files
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEB_NAME: ${{ needs.build.outputs.deb_name }}
+          ARCH: ${{ needs.build.outputs.arch }}
+        run: |
+          set -euo pipefail
+          # Same file under a fixed name, so that
+          # /releases/latest/download/<this name> always serves the newest release
+          # (the same idea as google-chrome-stable_current_amd64.deb).
+          STABLE_NAME="amazon-efs-utils-latest.${DISTRO}_${ARCH}.deb"
+          cp "dist/${DEB_NAME}" "dist/${STABLE_NAME}"
+          (cd dist && sha256sum -- *.deb)
+          echo "stable_name=${STABLE_NAME}" >> "$GITHUB_OUTPUT"
 
-      # Legacy rolling release, kept so the old fixed-tag URL
-      #   /releases/download/amazon-efs-utils-debian13/amazon-efs-utils-latest.debian13_amd64.deb
-      # keeps working. It must NOT be marked Latest: its publish date (and its
-      # tag) stay at the day it was first created, which made the sidebar show
-      # the newest build as "9 months ago".
-      - name: Update Rolling Release (legacy stable URL)
-        if: steps.check-version.outputs.should_build == 'true'
-        uses: softprops/action-gh-release@v2
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          tag_name: amazon-efs-utils-debian13
-          name: AWS EFS Utils for Debian 13 (rolling - newest build + archive)
-          body: |
-            **Latest Debian 13 (trixie) build of amazon-efs-utils**
+          subject-path: dist/*.deb
 
-            - Current package version: `${{ steps.build.outputs.pkg_version }}`
-            - Architecture: `${{ steps.build.outputs.arch }}`
-            - Files:
-              - `${{ steps.build.outputs.deb_name }}`
-              - `${{ steps.build.outputs.latest_name }}` (always updated)
-            - All previous versions are kept in this release.
-            - Built on: ${{ github.event_name == 'schedule' && 'scheduled run (every 6h)' || 'manual trigger' }}
-            - GitHub Actions run: ${{ github.run_id }}
-            - Verification: install + binary checks passed
-
-            > This is a rolling release kept for backward compatibility; its date
-            > is the day it was first published, not the date of the newest build.
-            > Each version also has its own release:
-            > [`${{ steps.check-version.outputs.tag }}`](https://github.com/${{ github.repository }}/releases/tag/${{ steps.check-version.outputs.tag }}).
-            > Preferred stable URL:
-            > `https://github.com/${{ github.repository }}/releases/latest/download/${{ steps.build.outputs.latest_name }}`
-          files: |
-            ${{ steps.build.outputs.deb_path }}
-            ${{ steps.build.outputs.latest_path }}
-          draft: false
-          prerelease: false
-          make_latest: false
+      - name: Create release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          NVR: ${{ needs.check.outputs.nvr }}
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+          PKG_VERSION: ${{ needs.build.outputs.pkg_version }}
+          ARCH: ${{ needs.build.outputs.arch }}
+          DEB_NAME: ${{ needs.build.outputs.deb_name }}
+          STABLE_NAME: ${{ steps.files.outputs.stable_name }}
+        run: |
+          set -euo pipefail
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          cat > notes.md <<EOF
+          **Debian 13 (trixie) build of [amazon-efs-utils](https://github.com/${UPSTREAM_REPO}) ${UPSTREAM_TAG}**
+
+          - Upstream: [${UPSTREAM_TAG}](https://github.com/${UPSTREAM_REPO}/tree/${UPSTREAM_TAG}), commit ${UPSTREAM_REPO}@${COMMIT}
+          - Package version: \`${PKG_VERSION}\`
+          - Architecture: \`${ARCH}\`
+          - Built from ${GITHUB_REPOSITORY}@${GITHUB_SHA} by [workflow run ${GITHUB_RUN_ID}](${RUN_URL}); install and binary checks passed
+
+          Files (identical):
+          - \`${DEB_NAME}\`
+          - \`${STABLE_NAME}\`: fixed name; \`${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/latest/download/${STABLE_NAME}\` always serves the newest release
+
+          Check that a file was built by this repository's workflow:
+          \`gh attestation verify ${STABLE_NAME} --repo ${GITHUB_REPOSITORY}\`
+          EOF
+
+          # gh uploads the files to a draft and publishes it only once all are in.
+          gh release create "$TAG" dist/*.deb \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "amazon-efs-utils-${DISTRO} v${NVR}" \
+            --notes-file notes.md \
+            --latest
+
+          LATEST=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
+          if [ "$LATEST" != "$TAG" ]; then
+            echo "::error::Published ${TAG}, but ${LATEST} is marked Latest"
+            exit 1
+          fi
+          echo "Published ${TAG} (Latest)" >> "$GITHUB_STEP_SUMMARY"
