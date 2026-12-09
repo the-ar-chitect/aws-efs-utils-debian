@@ -97,29 +97,35 @@ jobs:
           REPO: ${{ github.repository }}
           TAG: ${{ steps.check-version.outputs.tag }}
           NVR: ${{ steps.check-version.outputs.nvr }}
+        shell: bash
         run: |
-          set -eu
+          # pipefail: a failed upload in `curl | jq` must stop the step,
+          # otherwise the release would be marked Latest without the asset.
+          set -euo pipefail
           API="https://api.github.com/repos/${REPO}"
           api() { curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "$@"; }
 
-          REL=$(api "${API}/releases/tags/${TAG}")
-          REL_ID=$(echo "$REL" | jq -r .id)
+          # Keep the JSON in a file: echo'ing it through a shell variable can mangle
+          # the escapes in the release body (dash's echo expands \n).
+          REL=release.json
+          api "${API}/releases/tags/${TAG}" > "$REL"
+          REL_ID=$(jq -r .id "$REL")
 
           # e.g. amazon-efs-utils-4.0.1-1.debian13_amd64.deb -> amazon-efs-utils-latest.debian13_amd64.deb
-          DEB_NAME=$(echo "$REL" | jq -r --arg p "amazon-efs-utils-${NVR}." \
-            '.assets[].name | select(startswith($p) and endswith(".deb"))' | head -n1)
+          DEB_NAME=$(jq -r --arg p "amazon-efs-utils-${NVR}." \
+            '[.assets[].name | select(startswith($p) and endswith(".deb"))] | first // empty' "$REL")
           if [ -z "$DEB_NAME" ]; then
             echo "::warning::${TAG} has no amazon-efs-utils-${NVR}.*.deb asset; leaving it alone"
             exit 0
           fi
           STABLE_NAME="amazon-efs-utils-latest.${DEB_NAME#"amazon-efs-utils-${NVR}."}"
 
-          if echo "$REL" | jq -e --arg n "$STABLE_NAME" 'any(.assets[]; .name == $n)' >/dev/null; then
+          if jq -e --arg n "$STABLE_NAME" 'any(.assets[]; .name == $n)' "$REL" >/dev/null; then
             echo "${TAG} already has ${STABLE_NAME}"
           else
             echo "Adding ${STABLE_NAME} (copy of ${DEB_NAME}) to ${TAG}"
-            ASSET_ID=$(echo "$REL" | jq -r --arg n "$DEB_NAME" '.assets[] | select(.name == $n) | .id')
-            DIGEST=$(echo "$REL" | jq -r --arg n "$DEB_NAME" '.assets[] | select(.name == $n) | .digest // empty')
+            ASSET_ID=$(jq -r --arg n "$DEB_NAME" '.assets[] | select(.name == $n) | .id' "$REL")
+            DIGEST=$(jq -r --arg n "$DEB_NAME" '.assets[] | select(.name == $n) | .digest // empty' "$REL")
             curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/octet-stream" \
               -o "$STABLE_NAME" "${API}/releases/assets/${ASSET_ID}"
             if [ -n "$DIGEST" ]; then
