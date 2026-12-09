@@ -84,6 +84,64 @@ jobs:
             exit 1
           fi
 
+      # Runs when there is nothing new to build. Makes sure the release of the
+      # current upstream version is the one marked Latest (the repo sidebar
+      # shows its name and date) and carries the version-less .deb that
+      # /releases/latest/download/<name> serves. Does nothing once both hold;
+      # it also moves releases published before this rule onto it.
+      # Note: if another release is marked Latest by hand, this sets it back.
+      - name: Ensure Current Release Is Latest
+        if: steps.check-version.outputs.should_build == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.check-version.outputs.tag }}
+          NVR: ${{ steps.check-version.outputs.nvr }}
+        run: |
+          set -eu
+          API="https://api.github.com/repos/${REPO}"
+          api() { curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "$@"; }
+
+          REL=$(api "${API}/releases/tags/${TAG}")
+          REL_ID=$(echo "$REL" | jq -r .id)
+
+          # e.g. amazon-efs-utils-4.0.1-1.debian13_amd64.deb -> amazon-efs-utils-latest.debian13_amd64.deb
+          DEB_NAME=$(echo "$REL" | jq -r --arg p "amazon-efs-utils-${NVR}." \
+            '.assets[].name | select(startswith($p) and endswith(".deb"))' | head -n1)
+          if [ -z "$DEB_NAME" ]; then
+            echo "::warning::${TAG} has no amazon-efs-utils-${NVR}.*.deb asset; leaving it alone"
+            exit 0
+          fi
+          STABLE_NAME="amazon-efs-utils-latest.${DEB_NAME#"amazon-efs-utils-${NVR}."}"
+
+          if echo "$REL" | jq -e --arg n "$STABLE_NAME" 'any(.assets[]; .name == $n)' >/dev/null; then
+            echo "${TAG} already has ${STABLE_NAME}"
+          else
+            echo "Adding ${STABLE_NAME} (copy of ${DEB_NAME}) to ${TAG}"
+            ASSET_ID=$(echo "$REL" | jq -r --arg n "$DEB_NAME" '.assets[] | select(.name == $n) | .id')
+            DIGEST=$(echo "$REL" | jq -r --arg n "$DEB_NAME" '.assets[] | select(.name == $n) | .digest // empty')
+            curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/octet-stream" \
+              -o "$STABLE_NAME" "${API}/releases/assets/${ASSET_ID}"
+            if [ -n "$DIGEST" ]; then
+              echo "${DIGEST#sha256:}  ${STABLE_NAME}" | sha256sum -c -
+            fi
+            curl -fsS -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Content-Type: application/vnd.debian.binary-package" \
+              --data-binary "@${STABLE_NAME}" \
+              "https://uploads.github.com/repos/${REPO}/releases/${REL_ID}/assets?name=${STABLE_NAME}" \
+              | jq '{name, size, digest}'
+          fi
+
+          # Only after the asset is in place, so the /releases/latest/download/ URL never 404s.
+          LATEST_TAG=$(api "${API}/releases/latest" | jq -r .tag_name)
+          if [ "$LATEST_TAG" = "$TAG" ]; then
+            echo "${TAG} is already Latest"
+          else
+            echo "Latest is ${LATEST_TAG}; marking ${TAG} as Latest"
+            api -X PATCH "${API}/releases/${REL_ID}" -d '{"make_latest":"true"}' | jq '{tag_name, name}'
+          fi
+
       - name: Build Package
         id: build
         if: steps.check-version.outputs.should_build == 'true'
