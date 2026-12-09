@@ -15,8 +15,10 @@ This repository automatically builds and publishes clean, verified `.deb` packag
 
 | Package | Link | Description |
 |---------|------|-------------|
-| **Latest** | [amazon-efs-utils-latest.debian13_amd64.deb](https://github.com/the-ar-chitect/aws-efs-utils-debian/releases/download/amazon-efs-utils-debian13/amazon-efs-utils-latest.debian13_amd64.deb) | Always points to the newest build (stable URL) |
-| Previous versions | [releases page](https://github.com/the-ar-chitect/aws-efs-utils-debian/releases) | All historical builds are kept in the “Latest” release for easy access. |
+| **Latest** | [amazon-efs-utils-latest.debian13_amd64.deb](https://github.com/the-ar-chitect/aws-efs-utils-debian/releases/latest/download/amazon-efs-utils-latest.debian13_amd64.deb) | Always points to the newest build (stable URL) |
+| Previous versions | [releases page](https://github.com/the-ar-chitect/aws-efs-utils-debian/releases) | Every version has its own release; all builds are also collected in the [rolling release](https://github.com/the-ar-chitect/aws-efs-utils-debian/releases/tag/amazon-efs-utils-debian13). |
+
+> The older URL `https://github.com/the-ar-chitect/aws-efs-utils-debian/releases/download/amazon-efs-utils-debian13/amazon-efs-utils-latest.debian13_amd64.deb` still works and also always serves the newest build.
 
 
 ---
@@ -25,7 +27,7 @@ This repository automatically builds and publishes clean, verified `.deb` packag
 
 ```bash
 # 1. Download the latest package
-wget https://github.com/the-ar-chitect/aws-efs-utils-debian/releases/download/amazon-efs-utils-debian13/amazon-efs-utils-latest.debian13_amd64.deb
+wget https://github.com/the-ar-chitect/aws-efs-utils-debian/releases/latest/download/amazon-efs-utils-latest.debian13_amd64.deb
 
 # 2. Install
 sudo apt-get install -y ./amazon-efs-utils-latest.debian13_amd64.deb
@@ -54,7 +56,7 @@ sudo mount -t efs -o tls fs-12345678:/ /mnt/efs
 - Builds inside a clean `debian:trixie` container
 - Applies the correct `1.debian13` release suffix
 - Runs full install + binary verification
-- Publishes both a versioned release **and** updates the stable “latest” release
+- Publishes a versioned release (marked **Latest** on GitHub) and refreshes the rolling `amazon-efs-utils-debian13` release
 
 ---
 

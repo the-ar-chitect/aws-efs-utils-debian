@@ -185,18 +185,34 @@ jobs:
             - Built on: ${{ github.event_name == 'schedule' && 'scheduled run (every 6h)' || 'manual trigger' }}
             - GitHub Actions run: ${{ github.run_id }}
             - Verification: install + binary checks passed
-          files: ${{ steps.build.outputs.deb_path }}
+
+            Stable download URL (always resolves to the release marked *Latest*):
+            `https://github.com/${{ github.repository }}/releases/latest/download/${{ steps.build.outputs.latest_name }}`
+          # The version-less copy is attached here so that GitHub's built-in
+          # /releases/latest/download/<name> redirect resolves to this release.
+          files: |
+            ${{ steps.build.outputs.deb_path }}
+            ${{ steps.build.outputs.latest_path }}
           draft: false
           prerelease: false
+          # This release is the real "Latest": the repo sidebar shows its name
+          # and publish date. (The rolling release below never gets a new
+          # publish date -- updating a release does not re-publish it.)
+          make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Update Latest Release (stable URL)
+      # Legacy rolling release, kept so the old fixed-tag URL
+      #   /releases/download/amazon-efs-utils-debian13/amazon-efs-utils-latest.debian13_amd64.deb
+      # keeps working. It must NOT be marked Latest: its publish date (and its
+      # tag) stay at the day it was first created, which made the sidebar show
+      # the newest build as "9 months ago".
+      - name: Update Rolling Release (legacy stable URL)
         if: steps.check-version.outputs.should_build == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: amazon-efs-utils-debian13
-          name: AWS EFS Utils for Debian 13 (Latest)
+          name: AWS EFS Utils for Debian 13 (rolling - newest build + archive)
           body: |
             **Latest Debian 13 (trixie) build of amazon-efs-utils**
 
@@ -209,11 +225,18 @@ jobs:
             - Built on: ${{ github.event_name == 'schedule' && 'scheduled run (every 6h)' || 'manual trigger' }}
             - GitHub Actions run: ${{ github.run_id }}
             - Verification: install + binary checks passed
+
+            > This is a rolling release kept for backward compatibility; its date
+            > is the day it was first published, not the date of the newest build.
+            > Each version also has its own release:
+            > [`${{ steps.check-version.outputs.tag }}`](https://github.com/${{ github.repository }}/releases/tag/${{ steps.check-version.outputs.tag }}).
+            > Preferred stable URL:
+            > `https://github.com/${{ github.repository }}/releases/latest/download/${{ steps.build.outputs.latest_name }}`
           files: |
             ${{ steps.build.outputs.deb_path }}
             ${{ steps.build.outputs.latest_path }}
           draft: false
           prerelease: false
-          make_latest: true
+          make_latest: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
