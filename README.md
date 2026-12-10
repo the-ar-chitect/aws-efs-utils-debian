@@ -63,7 +63,7 @@ sudo mount -t efs -o tls fs-12345678:/ /mnt/efs
 
 ### 🔐 Verify a Download (optional)
 
-Every release after `4.0.1-1` comes with a signed [build provenance attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations). With the [GitHub CLI](https://cli.github.com/):
+Every release after `4.0.1-1` comes with a signed build provenance attestation (GitHub artifact attestations). With the [GitHub CLI](https://cli.github.com/):
 
 ```bash
 gh attestation verify amazon-efs-utils-latest.debian13_amd64.deb --repo the-ar-chitect/aws-efs-utils-debian
